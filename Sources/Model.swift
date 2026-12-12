@@ -183,6 +183,49 @@ enum ClaudeAppSessions {
         }
     }
 
+    // MARK: "Mark as unread" in the Claude app
+
+    private static let storage = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Application Support/Claude/Local Storage/leveldb", isDirectory: true)
+    private static var unreadCache: (stamp: Date, ids: Set<String>) = (.distantPast, [])
+    private static var unreadCheckedAt = Date.distantPast
+
+    /// Chats you marked as unread in the Claude app (their local_… ids). Claude keeps this in its
+    /// web storage (a LevelDB folder) under "epitaxy-unread-v1"; the newest copy wins: the live
+    /// .log file holds everything written since the last flush, else the highest-numbered table.
+    static func markedUnread() -> Set<String> {
+        if Date().timeIntervalSince(unreadCheckedAt) < 2 { return unreadCache.ids }
+        unreadCheckedAt = Date()
+        let fm = FileManager.default
+        let files = ((try? fm.contentsOfDirectory(at: storage, includingPropertiesForKeys: [.contentModificationDateKey])) ?? [])
+            .filter { ["log", "ldb"].contains($0.pathExtension) }
+        let stamp = files.compactMap { (try? $0.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate }.max() ?? .distantPast
+        if stamp == unreadCache.stamp { return unreadCache.ids }
+        // newest first: the .log, then tables by number, highest first
+        let ordered = files.sorted { a, b in
+            if (a.pathExtension == "log") != (b.pathExtension == "log") { return a.pathExtension == "log" }
+            return a.lastPathComponent > b.lastPathComponent
+        }
+        var ids: Set<String>?
+        for f in ordered {
+            guard let d = try? Data(contentsOf: f), let text = String(data: d, encoding: .isoLatin1) else { continue }
+            guard let r = text.range(of: "\"explicitUnreadIds\":[", options: .backwards) else { continue }
+            guard let end = text[r.upperBound...].firstIndex(of: "]") else { continue }
+            let list = text[r.upperBound..<end]
+            ids = Set(list.split(separator: ",").map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "\" ")) }
+                        .filter { $0.hasPrefix("local_") })
+            break
+        }
+        unreadCache = (stamp, ids ?? [])
+        return unreadCache.ids
+    }
+
+    /// One Claude app chat by its local_… id, for showing a chat the notch wasn't tracking.
+    static func chat(hostId: String) -> (cliId: String, title: String, cwd: String, at: Double)? {
+        guard let f = file(for: hostId), let e = entry(f), let id = e.cliId, !id.isEmpty else { return nil }
+        return (id, e.title ?? "", e.cwd ?? "", e.activity)
+    }
+
     static func title(for hostId: String) -> String? {
         guard !hostId.isEmpty, let f = file(for: hostId) else { return nil }
         return entry(f)?.title
@@ -415,8 +458,11 @@ final class RunStore: ObservableObject {
             if r.state == .running, Date().timeIntervalSince(r.lastEventAt) > 3, wasInterrupted(r) {
                 settleIdle(sid); changed = true; continue
             }
-            // 3. last resort for runs with no known process: nothing happened for 45 minutes
-            if r.pid == 0, r.state == .running {
+            // 3. last resort: nothing happened for 45 minutes. A working chat sends a hook event
+            //    for every tool it uses and keeps writing its transcript; one that's silent this
+            //    long has ended without telling us. (Its process can still be alive: the Claude
+            //    app keeps one per open chat, so "process alive" alone never meant "working".)
+            if r.state == .running {
                 var last = r.lastEventAt
                 if let m = mtime(r.transcriptPath) { last = max(last, m) }
                 if Date().timeIntervalSince(last) > 45 * 60 { settleIdle(sid); changed = true }
@@ -452,18 +498,55 @@ final class RunStore: ObservableObject {
 
     // MARK: seen
 
+    /// Chats marked unread in the Claude app (local_… ids), as last seen.
+    private var markedUnread: Set<String> = []
+
+    /// "Mark as unread" in Claude shows here as unread too (the blue dot), and stays so until you
+    /// open the chat in Claude (which clears Claude's mark) or here.
+    private func syncMarkedUnread() -> Bool {
+        let now = ClaudeAppSessions.markedUnread()
+        guard now != markedUnread else { return false }
+        let added = now.subtracting(markedUnread), removed = markedUnread.subtracting(now)
+        markedUnread = now
+        for host in added {
+            if let id = runs.values.first(where: { $0.hostSession == host && !$0.isQuickChat })?.id {
+                guard runs[id]?.state != .running, runs[id]?.state != .waiting else { continue }
+                runs[id]?.state = .finished
+                runs[id]?.seen = false
+                if runs[id]?.finishedAt == nil { runs[id]?.finishedAt = Date() }
+            } else if let c = ClaudeAppSessions.chat(hostId: host) {
+                var r = runs[c.cliId] ?? Run(id: c.cliId)
+                r.hostSession = host
+                r.cwd = c.cwd
+                r.title = c.title
+                r.bundle = claudeBundleID
+                r.state = .finished
+                r.seen = false
+                r.startedAt = Date(timeIntervalSince1970: c.at)
+                r.finishedAt = Date(timeIntervalSince1970: c.at)
+                r.lastEventAt = r.finishedAt ?? Date()
+                runs[c.cliId] = r
+            }
+        }
+        // the mark went away in Claude (you opened it there): read here too
+        for host in removed {
+            for r in runs.values where r.hostSession == host && r.state == .finished { runs[r.id]?.seen = true }
+        }
+        return true
+    }
+
     /// A finished run counts as seen once you open it after it finished.
     private func autoMarkSeen() -> Bool {
+        var changed = syncMarkedUnread()
         // finished and not opened yet, or asking for your OK and not looked at yet
-        let unseen = runs.values.filter { ($0.state == .finished && !$0.seen) || $0.needsYou }
-        guard !unseen.isEmpty else { return false }
+        let unseen = runs.values.filter { (($0.state == .finished && !$0.seen) || $0.needsYou) && !markedUnread.contains($0.hostSession) }
+        guard !unseen.isEmpty else { return changed }
         let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
         var focusedNow: String?
         if front == claudeBundleID, Date().timeIntervalSince(lastOnScreenCheck) > 1.5 {
             lastOnScreenCheck = Date()
             focusedNow = ClaudeAppSessions.focusedSessionId()
         }
-        var changed = false
         for r in unseen {
             let done = r.needsYou ? (r.waitingSince ?? r.lastEventAt) : (r.finishedAt ?? r.lastEventAt)
             var seen = false
@@ -573,6 +656,8 @@ final class RunStore: ObservableObject {
             }
 
         case "SessionEnd":
+            // a reply sent from the notch into this chat ended, not the chat itself
+            if QuickChat.shared.isOwnSessionEnd(sid) { return false }
             runs[sid] = nil
             offsets[sid] = nil
             inodes[sid] = nil

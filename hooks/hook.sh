@@ -47,12 +47,19 @@ if [ "$tool" = "cursor" ]; then
   esac
 fi
 
-# session_id from the hook payload (no jq dependency). Escaped quotes inside
-# prompts (\"session_id\") cannot match this pattern. Cursor also sends conversation_id.
-sid=$(printf '%s' "$payload" | /usr/bin/sed -n 's/.*"session_id"[[:space:]]*:[[:space:]]*"\([A-Za-z0-9_-]*\)".*/\1/p' | head -1)
-[ -z "$sid" ] && sid=$(printf '%s' "$payload" | /usr/bin/sed -n 's/.*"conversation_id"[[:space:]]*:[[:space:]]*"\([A-Za-z0-9_-]*\)".*/\1/p' | head -1)
+# The FIRST value of a top-level key in the hook payload (no jq dependency). The payload
+# starts with its own fields (session_id, transcript_path, cwd, hook_event_name, …) and only
+# then the tool's input, which can carry keys of the same name (a tool that looks up another
+# session has a "session_id" of its own). Taking the last match instead filed those tool
+# calls as separate chats that never finished. Escaped quotes inside prompts can't match.
+first() {
+  printf '%s' "$payload" | grep -o "\"$1\"[[:space:]]*:[[:space:]]*\"[A-Za-z0-9_-]*\"" | head -1 \
+    | /usr/bin/sed 's/.*:[[:space:]]*"\([A-Za-z0-9_-]*\)"/\1/'
+}
+sid=$(first session_id)
+[ -z "$sid" ] && sid=$(first conversation_id)        # Cursor
 [ -z "$sid" ] && { reply "$raw"; exit 0; }
-[ -z "$event" ] && event=$(printf '%s' "$payload" | /usr/bin/sed -n 's/.*"hook_event_name"[[:space:]]*:[[:space:]]*"\([A-Za-z]*\)".*/\1/p' | head -1)
+[ -z "$event" ] && event=$(first hook_event_name)
 
 esc() { printf '%s' "$1" | /usr/bin/sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'; }
 

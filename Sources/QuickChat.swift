@@ -57,8 +57,11 @@ final class QuickChat: ObservableObject {
     }
     private(set) var sessionId: String?
 
-    /// The chat this conversation continues from (nil = a fresh chat in `folder`).
-    /// Its context is branched with --fork-session, so the original chat is never touched.
+    /// The chat this conversation continues (nil = a fresh chat in `folder`). Replies go into
+    /// that very chat (--resume, no fork), so they show up in the Claude app too: Claude reloads
+    /// the chat's history when you open it, and its next answer knows what was said here.
+    /// (Tested: a message written from outside appears after reopening the chat, and Claude's
+    /// next reply in the app knew its content.) Never while Claude itself is answering in it.
     @Published private(set) var target: Run?
 
     private var process: Process?
@@ -114,7 +117,7 @@ final class QuickChat: ObservableObject {
         guard reply?.state == .finished, reply?.seen == false else { return }
         reply?.seen = true
     }
-    /// Set when you pick a chat yourself (⌘K, the menu, ⌃Tab): opening the big chat right
+    /// Set when you pick a chat yourself (⌘K, the menu, Tab): opening the big chat right
     /// after keeps it instead of jumping back to the chat on screen.
     private(set) var explicitPick = false
 
@@ -290,23 +293,78 @@ final class QuickChat: ObservableObject {
         !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty
     }
 
+    /// Messages you sent while Claude was still answering: they go out, in order, once it's done.
+    private var queue: [(text: String, pics: [Attachment])] = []
+    @Published private(set) var queuedCount = 0
+
+    /// The Claude app chat this reply goes into (set while it runs and a moment after).
+    private(set) var directId: String?
+    private var directEndedAt: [String: Date] = [:]
+
+    /// The end of a run started from here: its hook sends SessionEnd, which must not make the
+    /// chat itself drop out of the list.
+    func isOwnSessionEnd(_ sid: String) -> Bool {
+        if isRunning && directId == sid { return true }
+        if let t = directEndedAt[sid], Date().timeIntervalSince(t) < 20 { return true }
+        return false
+    }
+
+    /// Claude is answering in that chat right now (in the app): wait, don't write over it.
+    private func busyInClaude() -> Bool {
+        guard let id = sessionId ?? target?.id, let r = RunStore.shared.runs[id] else { return false }
+        return r.state == .running || r.state == .waiting
+    }
+    private var waitingSince: Date?
+
+    /// Sends what's waiting once the chat is free (Claude finished there, or our last reply did).
+    private func pumpQueue() {
+        guard !isRunning, !queue.isEmpty else { waitingSince = nil; return }
+        if busyInClaude(), Date().timeIntervalSince(waitingSince ?? Date()) < 600 {
+            if waitingSince == nil { waitingSince = Date() }
+            status = "Waiting for Claude to finish in that chat…"
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.pumpQueue() }
+            return
+        }
+        waitingSince = nil
+        let next = queue.removeFirst()
+        queuedCount = queue.count
+        start(text: next.text, pics: next.pics)
+    }
+
     func send() {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         let pics = attachments
-        guard !text.isEmpty || !pics.isEmpty, !isRunning else { return }
-        guard let cli = Self.cliURL() else {
-            items.append(ChatItem(kind: .error, text: "Couldn't find Claude Code. Install the Claude app or the Claude Code CLI."))
-            return
-        }
+        guard !text.isEmpty || !pics.isEmpty else { return }
         clearingForSend = true
         draft = ""
         clearingForSend = false
         attachments = []
         notice = nil
+        flashSent()
         // a push-opened notch closes once the message is on its way and the cursor is outside
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { NotchController.shared.hoverCheck() }
+        // still answering here, or Claude is busy in that chat: it goes out right after, in order
+        queue.append((text, pics))
+        queuedCount = isRunning || busyInClaude() ? queue.count : queue.count - 1
+        pumpQueue()
+    }
+
+    private func flashSent() {
+        justSent = true
+        let token = UUID(); sentToken = token
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            if self?.sentToken == token { self?.justSent = false }
+        }
+    }
+    private var sentToken = UUID()
+
+    private func start(text: String, pics: [Attachment]) {
+        guard let cli = Self.cliURL() else {
+            items.append(ChatItem(kind: .error, text: "Couldn't find Claude Code. Install the Claude app or the Claude Code CLI."))
+            return
+        }
         if items.isEmpty, let t = target {
-            items.append(ChatItem(kind: .note, text: "Continuing from “\(t.headline)”. The original chat stays as it is."))
+            items.append(ChatItem(kind: .note, text: "Continuing “\(t.headline)”: your messages go into that chat in Claude too."))
         }
         items.append(ChatItem(kind: .user, text: text, images: pics.map(\.thumb)))
         var r = target ?? Run(id: "notch-quick-chat")
@@ -317,8 +375,6 @@ final class QuickChat: ObservableObject {
         r.startedAt = Date()
         r.finishedAt = nil
         reply = r
-        justSent = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) { [weak self] in self?.justSent = false }
         status = "Thinking…"
         isRunning = true
         gotResult = false
@@ -331,8 +387,9 @@ final class QuickChat: ObservableObject {
         if let sid = sessionId {
             args += ["--resume", sid]
         } else if let t = target {
-            args += ["--resume", t.id, "--fork-session"]     // branch off that chat's context
+            args += ["--resume", t.id]                       // straight into that chat
         }
+        directId = sessionId ?? target?.id
 
         let p = Process()
         p.executableURL = cli
@@ -342,9 +399,10 @@ final class QuickChat: ObservableObject {
         if let path = Self.loginPath { env["PATH"] = path }
         else { env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" }
         for k in env.keys where k.hasPrefix("CLAUDE_CODE_") || k == "CLAUDECODE" { env[k] = nil }
-        // the hook marks the chat as ours by this (else it shows up as a second, separate row).
-        // Started by launchd (the crash watchdog), the app doesn't have it set on its own.
-        env["__CFBundleIdentifier"] = ownBundleID
+        // The hook records which app a chat belongs to by this. A reply into a Claude app chat
+        // stays that chat's (its row just turns working); a new chat from here is ours.
+        // (Started by launchd, the crash watchdog, the app doesn't have it set on its own.)
+        env["__CFBundleIdentifier"] = directId != nil ? claudeBundleID : ownBundleID
         p.environment = env
 
         let out = Pipe(), err = Pipe(), inp = Pipe()
@@ -403,6 +461,7 @@ final class QuickChat: ObservableObject {
     }
 
     func stop() {
+        queue = []; queuedCount = 0                      // stopping also drops what was waiting
         guard let p = process, p.isRunning else { return }
         p.interrupt()      // SIGINT, like pressing Esc
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { if p.isRunning { p.terminate() } }
@@ -509,6 +568,9 @@ final class QuickChat: ObservableObject {
         reply?.failed = items.last?.kind == .error
         // already looking at it in the big chat: nothing new to point out
         if NotchController.shared.currentMode == .full { reply?.seen = true }
+        if let d = directId { directEndedAt[d] = Date() }
+        // what you sent meanwhile goes out now (after a moment, so this run's Stop is in)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.pumpQueue() }
     }
 
     static func toolLabel(_ name: String, input: [String: Any]?) -> String {

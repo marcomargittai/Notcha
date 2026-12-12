@@ -864,7 +864,7 @@ final class NotchController {
         }
     }
 
-    /// ⌃Tab / ⌃⇧Tab: step through your recent chats like browser tabs (wraps around).
+    /// Tab / ⇧Tab: step through your recent chats like browser tabs (wraps around).
     func cycleChat(backwards: Bool) {
         let list = store.recentChats
         guard !list.isEmpty, !chat.isRunning else { return }
@@ -1274,13 +1274,14 @@ final class NotchController {
                 case 126: search.move(-1); return nil                                    // ↑
                 case 36, 76: search.pickSelected(); return nil                           // ↩
                 case 53: search.close(); return nil                                      // esc: back, not shut
+                case 48: search.move(e.modifierFlags.contains(.shift) ? -1 : 1); return nil   // Tab / ⇧Tab
                 default: break
                 }
                 if e.modifierFlags.contains(.control), e.charactersIgnoringModifiers == "n" { search.move(1); return nil }
                 if e.modifierFlags.contains(.control), e.charactersIgnoringModifiers == "p" { search.move(-1); return nil }
                 if cmd, e.charactersIgnoringModifiers == "n" { search.close(refocus: false) }
             }
-            if e.keyCode == 48, e.modifierFlags.contains(.control) {                     // ⌃Tab / ⌃⇧Tab
+            if e.keyCode == 48, e.modifierFlags.isDisjoint(with: [.command, .option]) {    // Tab / ⇧Tab (⌃Tab too)
                 self?.cycleChat(backwards: e.modifierFlags.contains(.shift))
                 return nil
             }
@@ -1896,7 +1897,7 @@ struct SettingsMenu: View {
             Toggle("Sound", isOn: $store.soundEnabled)
             Toggle("Open at Login", isOn: Binding(get: { login }, set: { LoginItem.set($0); login = LoginItem.isOn }))
             Divider()
-            Text("Open with ⌥Space · ⌃Tab switches chats")
+            Text("Open with ⌥Space · Tab switches chats")
             if !hooksInstalled {
                 Button("Connect to Claude Code") { try? HookInstaller.install(); hooksInstalled = HookInstaller.isInstalled }
             }
@@ -1943,14 +1944,10 @@ struct RunRow: View {
     var body: some View {
         HStack(spacing: 6) {
             Button {
-                if chat.reply?.id == run.id && (run.state == .running || !run.seen) {
-                    if chat.target?.id != run.id { chat.choose(run) } else { chat.keepTarget() }
-                    NotchController.shared.openFull()              // your message from here: see it in the big chat
-                } else {
-                    NotchController.shared.collapse()
-                    RunStore.shared.markSeen(run)
-                    RunStore.shared.open(run)
-                }
+                NotchController.shared.collapse()
+                RunStore.shared.markSeen(run)
+                if chat.reply?.id == run.id { chat.replySeen() }
+                RunStore.shared.open(run)                          // the chat itself, in Claude
             } label: {
                 HStack(spacing: 11) {
                     indicator.frame(width: 18, height: 18)
@@ -1959,10 +1956,17 @@ struct RunRow: View {
                         Text(run.subline).font(.system(size: 11)).foregroundStyle(.white.opacity(0.45)).lineLimit(1)
                     }
                     Spacer(minLength: 6)
-                    TimelineView(.periodic(from: .now, by: 1)) { _ in
-                        Text(trailing)
-                            .font(.system(size: 11).monospacedDigit())
-                            .foregroundStyle(.white.opacity(0.4))
+                    if let note = sentNote {
+                        Label(note, systemImage: "checkmark")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.75))
+                            .transition(.opacity)
+                    } else {
+                        TimelineView(.periodic(from: .now, by: 1)) { _ in
+                            Text(trailing)
+                                .font(.system(size: 11).monospacedDigit())
+                                .foregroundStyle(.white.opacity(0.4))
+                        }
                     }
                 }
                 .contentShape(Rectangle())
@@ -1998,6 +2002,13 @@ struct RunRow: View {
         .background(RoundedRectangle(cornerRadius: 10, style: .continuous)
             .fill(Color.white.opacity(selected ? 0.1 : (hover ? 0.06 : 0))))
         .onHover { hover = $0 }
+    }
+
+    /// Feedback on the row your message went to: "Sent", or how many wait for Claude to finish.
+    private var sentNote: String? {
+        guard chat.reply?.id == run.id else { return nil }
+        if chat.queuedCount > 0 { return chat.queuedCount == 1 ? "Sent · next up" : "\(chat.queuedCount) waiting" }
+        return chat.justSent ? "Sent" : nil
     }
 
     private var trailing: String {
@@ -2249,13 +2260,14 @@ struct Composer: View {
 
     @ViewBuilder private var sendButton: some View {
         let empty = !chat.canSend
+        let stopping = chat.isRunning && empty           // a typed message is sent even while it works
         Button {
-            chat.isRunning ? chat.stop() : chat.send()
+            stopping ? chat.stop() : chat.send()
         } label: {
             ZStack {
                 Circle().fill(Color.white.opacity(chat.isRunning || !empty ? 0.95 : 0.12))
-                Image(systemName: chat.justSent ? "checkmark" : chat.isRunning ? "stop.fill" : "arrow.up")
-                    .font(.system(size: chat.justSent ? 11 : chat.isRunning ? 9 : 12, weight: .bold))
+                Image(systemName: chat.justSent ? "checkmark" : stopping ? "stop.fill" : "arrow.up")
+                    .font(.system(size: chat.justSent ? 11 : stopping ? 9 : 12, weight: .bold))
                     .contentTransition(.symbolEffect(.replace))
                     .animation(.easeOut(duration: 0.15), value: chat.justSent)
                     .foregroundStyle(chat.isRunning || !empty ? Color.black : Color.white.opacity(0.4))
@@ -2264,7 +2276,7 @@ struct Composer: View {
         }
         .buttonStyle(.plain)
         .disabled(!chat.isRunning && empty)
-        .help(chat.isRunning ? "Stop" : "Send (Return)")
+        .help(stopping ? "Stop" : "Send (Return)")
     }
 }
 
