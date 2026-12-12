@@ -756,18 +756,20 @@ final class NotchController {
         let body = shapeGlobal
         guard body.width > 0, g.screen.contains(m) || m.y >= g.screen.maxY - 1 else { relaxDrop(); return }
 
-        let reach: CGFloat = 130, side: CGFloat = NotchShape.sideReach + 90
+        // Only a cursor coming from below, close to the notch, makes it reach out. Up in the
+        // menu bar (level with the notch) it stays still: that's where you use the menu bar.
+        let reach: CGFloat = 46, side: CGFloat = NotchShape.sideReach + 24
         let below = body.minY - m.y                                      // > 0 under the shape
         let outside = max(body.minX + 8 - m.x, 0, m.x - (body.maxX - 8)) // sideways distance past the ends
-        guard below < reach, below > -body.height - 2, outside < side else { relaxDrop(); return }
+        guard below > 0, below < reach, outside < side else { relaxDrop(); return }
 
-        let v = below <= 0 ? 1 : 1 - below / reach
+        let v = 1 - below / reach
         let h = 1 - outside / side
         var t = max(0, min(1, v * h))
         t = t * t * (3 - 2 * t)                                          // smoothstep
 
-        let depth = min(NotchShape.dropRoom - 1, 2 + 6 * t + 4 * pushBoost)   // deeper as you come close / push
-        let width = 160 + 100 * t                      // a broad belly centred under the cursor
+        let depth = min(NotchShape.dropRoom - 1, 1 + 3 * t)   // a subtle swell, deeper as you come close
+        let width = 120 + 50 * t                        // a broad belly centred under the cursor
         // under the notch it follows you exactly; beside it, it reaches out toward you
         let x = min(max(m.x, body.minX - NotchShape.sideReach), body.maxX + NotchShape.sideReach) - body.minX
         if !dropActive {
@@ -2565,6 +2567,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var altSpace: HotKey?
 
     func applicationDidFinishLaunching(_ n: Notification) {
+        if let i = CommandLine.arguments.firstIndex(of: "--health-shot"), i + 1 < CommandLine.arguments.count {
+            HealthDebug.shot(to: CommandLine.arguments[i + 1])     // renders the Mac Health pages to PNGs, then quits
+            return
+        }
         // run under launchd so a crash restarts us; this copy steps aside for the supervised one
         if Watchdog.handOff() { exit(0) }
         if Watchdog.inCrashLoop() { Watchdog.markCleanExit(); exit(0) }
@@ -2588,6 +2594,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NotchController.shared.toggle()
         }
         BackgroundCursor.enable()
+        HealthMenu.shared.install()      // Mac Health, top right of the menu bar
         // keep the installed hook script in step with the app's bundled copy
         if HookInstaller.isInstalled, let bundled = Bundle.main.url(forResource: "hook", withExtension: "sh"),
            let a = try? Data(contentsOf: bundled), let b = try? Data(contentsOf: HookInstaller.hookURL), a != b {
