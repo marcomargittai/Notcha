@@ -71,6 +71,7 @@ final class TranscriptLoader: ObservableObject {
 
     static func transcriptPath(for r: Run) -> String? {
         if !r.transcriptPath.isEmpty, FileManager.default.fileExists(atPath: r.transcriptPath) { return r.transcriptPath }
+        if r.isCodex { return codexTranscript(id: r.id) }
         // fall back to looking it up by session id
         let projects = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude/projects")
         for d in (try? FileManager.default.contentsOfDirectory(atPath: projects.path)) ?? [] {
@@ -80,11 +81,72 @@ final class TranscriptLoader: ObservableObject {
         return nil
     }
 
+    /// A Codex chat's log: ~/.codex/sessions/<year>/<month>/<day>/rollout-<time>-<id>.jsonl
+    /// (newest days first, so the search stays short).
+    static func codexTranscript(id: String) -> String? {
+        let fm = FileManager.default
+        let root = fm.homeDirectoryForCurrentUser.appendingPathComponent(".codex/sessions").path
+        func sub(_ p: String) -> [String] {
+            ((try? fm.contentsOfDirectory(atPath: p)) ?? []).sorted(by: >).map { (p as NSString).appendingPathComponent($0) }
+        }
+        var days = 0
+        for y in sub(root) { for m in sub(y) { for d in sub(m) {
+            for f in sub(d) where f.hasSuffix("\(id).jsonl") { return f }
+            days += 1
+            if days > 60 { return nil }
+        } } }
+        return nil
+    }
+
+    /// The last messages of a Codex chat log (`response_item` lines holding a `message`).
+    static func parseCodex(path: String, limit: Int = 120) -> [HistoryMessage] {
+        guard let h = FileHandle(forReadingAtPath: path) else { return [] }
+        defer { try? h.close() }
+        let size = (try? h.seekToEnd()) ?? 0
+        let chunk: UInt64 = 4_000_000
+        let start = size > chunk ? size - chunk : 0
+        try? h.seek(toOffset: start)
+        guard var data = try? h.readToEnd() else { return [] }
+        if start > 0, let nl = data.firstIndex(of: 0x0A) { data = data.subdata(in: data.index(after: nl)..<data.endIndex) }
+        let tag = Data("\"response_item\"".utf8)
+        var picked: [(fromUser: Bool, text: String)] = []
+        for line in data.split(separator: 0x0A) where line.range(of: tag) != nil {
+            guard let o = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+                  let p = o["payload"] as? [String: Any], p["type"] as? String == "message",
+                  let role = p["role"] as? String, role == "user" || role == "assistant",
+                  let blocks = p["content"] as? [[String: Any]] else { continue }
+            let texts = blocks.compactMap { b -> String? in
+                let t = b["type"] as? String
+                return t == "input_text" || t == "output_text" ? b["text"] as? String : nil
+            }.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+             .filter { !$0.isEmpty && !$0.hasPrefix("<") && !$0.hasPrefix("# AGENTS.md") }
+            guard !texts.isEmpty else { continue }
+            picked.append((role == "user", texts.joined(separator: "\n\n")))
+        }
+        return merge(picked.suffix(limit * 2), limit: limit)
+    }
+
+    /// Oldest first in, messages out: back-to-back replies become one.
+    private static func merge<S: Sequence>(_ picked: S, limit: Int) -> [HistoryMessage] where S.Element == (fromUser: Bool, text: String) {
+        var out: [HistoryMessage] = []
+        var n = 0
+        for p in picked {
+            if let last = out.last, !last.fromUser, !p.fromUser {
+                out[out.count - 1].text += "\n\n" + p.text
+            } else {
+                n += 1
+                out.append(HistoryMessage(id: n, fromUser: p.fromUser, text: p.text))
+            }
+        }
+        return Array(out.suffix(limit))
+    }
+
     /// The last ~120 messages. Reads only the end of the file (transcripts grow to tens of MB,
     /// mostly tool output) and walks it backwards, decoding only lines that can hold a message,
     /// and stops as soon as it has enough. Skips system wrappers (`<…>`), tool calls/results,
     /// thinking, meta and side-chain entries; merges back-to-back replies from Claude.
     static func parse(path: String, limit: Int = 120) -> [HistoryMessage] {
+        if path.contains("/.codex/") { return parseCodex(path: path, limit: limit) }
         guard let h = FileHandle(forReadingAtPath: path) else { return [] }
         defer { try? h.close() }
         let size = (try? h.seekToEnd()) ?? 0
@@ -121,17 +183,7 @@ final class TranscriptLoader: ObservableObject {
             picked.append((type == "user", cleaned.joined(separator: "\n\n")))
         }
 
-        var out: [HistoryMessage] = []
-        var n = 0
-        for p in picked.reversed() {
-            if let last = out.last, !last.fromUser, !p.fromUser {
-                out[out.count - 1].text += "\n\n" + p.text
-            } else {
-                n += 1
-                out.append(HistoryMessage(id: n, fromUser: p.fromUser, text: p.text))
-            }
-        }
-        return Array(out.suffix(limit))
+        return merge(picked.reversed(), limit: limit)
     }
 }
 
@@ -370,7 +422,7 @@ struct FullChatView: View {
     private var emptyState: some View {
         VStack(spacing: 6) {
             Image(systemName: "sparkle").font(.system(size: 22, weight: .light)).foregroundStyle(.white.opacity(0.25))
-            Text("Ask Claude anything about \(chat.folderName).")
+            Text("Ask \(chat.agent.name) anything about \(chat.folderName).")
                 .font(.system(size: 12.5)).foregroundStyle(.white.opacity(0.4))
         }
         .frame(maxWidth: .infinity)

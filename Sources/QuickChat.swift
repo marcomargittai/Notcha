@@ -1,7 +1,8 @@
-// Notcha — quick chat: talk to Claude Code from the notch without opening a window.
+// Notcha — quick chat: talk to Claude Code or Codex from the notch without opening a window.
 //
-// Runs the Claude Code CLI headless (`claude -p --output-format stream-json`) in the
-// chosen project folder and streams the answer back. Follow-ups use `--resume`.
+// Runs the Claude Code CLI headless (`claude -p --output-format stream-json`), or the Codex
+// CLI (`codex exec --json`), in the chosen project folder and streams the answer back.
+// Follow-ups use `--resume` / `codex exec resume`.
 
 import AppKit
 import Combine
@@ -23,8 +24,29 @@ struct Attachment: Identifiable, Equatable {
     static func == (a: Attachment, b: Attachment) -> Bool { a.id == b.id }
 }
 
+/// Who answers in the chat box.
+enum Agent: String, CaseIterable {
+    case claude, codex
+    var name: String { self == .codex ? "Codex" : "Claude" }
+}
+
 final class QuickChat: ObservableObject {
     static let shared = QuickChat()
+
+    /// Who a new chat goes to (an existing chat always stays with its own agent).
+    @Published var newChatAgent = Agent(rawValue: UserDefaults.standard.string(forKey: "newChatAgent") ?? "") ?? .claude {
+        didSet {
+            UserDefaults.standard.set(newChatAgent.rawValue, forKey: "newChatAgent")
+            if oldValue != newChatAgent && target == nil { newChat() }
+        }
+    }
+    /// Who answers right now: the chat you're continuing decides, else your pick for new chats.
+    var agent: Agent {
+        if let t = target { return t.isCodex ? .codex : .claude }
+        return newChatAgent
+    }
+    /// The agent of the conversation running in the box (set when it starts).
+    private var runningAgent: Agent = .claude
 
     @Published private(set) var items: [ChatItem] = []
     @Published private(set) var isRunning = false
@@ -130,8 +152,9 @@ final class QuickChat: ObservableObject {
         explicitPick = true
     }
 
-    func startNewChat(in folder: String? = nil) {
+    func startNewChat(in folder: String? = nil, with agent: Agent? = nil) {
         newChat()
+        if let a = agent { newChatAgent = a }
         if let f = folder { suppressReset = true; self.folder = f; suppressReset = false }
         explicitNew = true
     }
@@ -171,6 +194,26 @@ final class QuickChat: ObservableObject {
         }
         for p in ["/opt/homebrew/bin/claude", "/usr/local/bin/claude"] where fm.isExecutableFile(atPath: p) {
             return URL(fileURLWithPath: p)
+        }
+        return nil
+    }
+
+    /// The Codex CLI: on your PATH (npm, Homebrew), or the copy inside the Codex app.
+    static func codexURL() -> URL? {
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser.path
+        var dirs = (loginPath ?? "").split(separator: ":").map(String.init)
+        dirs += ["/opt/homebrew/bin", "/usr/local/bin", home + "/.local/bin", home + "/.npm-global/bin",
+                 home + "/.bun/bin", home + "/.volta/bin"]
+        for d in dirs {
+            let p = (d as NSString).appendingPathComponent("codex")
+            if fm.isExecutableFile(atPath: p) { return URL(fileURLWithPath: p) }
+        }
+        for app in ["/Applications/Codex.app", home + "/Applications/Codex.app"] {
+            for sub in ["Contents/Resources/codex", "Contents/Resources/bin/codex", "Contents/MacOS/codex"] {
+                let p = (app as NSString).appendingPathComponent(sub)
+                if fm.isExecutableFile(atPath: p) { return URL(fileURLWithPath: p) }
+            }
         }
         return nil
     }
@@ -321,7 +364,7 @@ final class QuickChat: ObservableObject {
         guard !isRunning, !queue.isEmpty else { waitingSince = nil; return }
         if busyInClaude(), Date().timeIntervalSince(waitingSince ?? Date()) < 600 {
             if waitingSince == nil { waitingSince = Date() }
-            status = "Waiting for Claude to finish in that chat…"
+            status = "Waiting for \(agent.name) to finish in that chat…"
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.pumpQueue() }
             return
         }
@@ -359,6 +402,7 @@ final class QuickChat: ObservableObject {
     private var sentToken = UUID()
 
     private func start(text: String, pics: [Attachment]) {
+        if agent == .codex { startCodex(text: text, pics: pics); return }
         guard let cli = Self.cliURL() else {
             items.append(ChatItem(kind: .error, text: "Couldn't find Claude Code. Install the Claude app or the Claude Code CLI."))
             return
@@ -367,6 +411,7 @@ final class QuickChat: ObservableObject {
             items.append(ChatItem(kind: .note, text: "Continuing “\(t.headline)”: your messages go into that chat in Claude too."))
         }
         items.append(ChatItem(kind: .user, text: text, images: pics.map(\.thumb)))
+        runningAgent = .claude
         var r = target ?? Run(id: "notch-quick-chat")
         if target == nil { r.title = "Quick chat"; r.cwd = folder }
         r.state = .running
@@ -404,7 +449,12 @@ final class QuickChat: ObservableObject {
         // (Started by launchd, the crash watchdog, the app doesn't have it set on its own.)
         env["__CFBundleIdentifier"] = directId != nil ? claudeBundleID : ownBundleID
         p.environment = env
+        launch(p, stdin: { Self.userMessage(text: text, images: pics) }, pics: pics)
+    }
 
+    /// Runs the CLI and streams its output into `ingest`. `stdin` is built off the main thread,
+    /// written, then closed.
+    private func launch(_ p: Process, stdin payload: @escaping () -> Data, pics: [Attachment]) {
         let out = Pipe(), err = Pipe(), inp = Pipe()
         p.standardOutput = out
         p.standardError = err
@@ -430,16 +480,135 @@ final class QuickChat: ObservableObject {
             let h = inp.fileHandleForWriting
             _ = fcntl(h.fileDescriptor, F_SETNOSIGPIPE, 1)     // the CLI may quit before reading it all
             DispatchQueue.global(qos: .userInitiated).async {
-                let payload = Self.userMessage(text: text, images: pics)
-                try? h.write(contentsOf: payload)
+                try? h.write(contentsOf: payload())
                 try? h.close()
             }
         } catch {
             isRunning = false
             status = nil
             attachments = pics
-            items.append(ChatItem(kind: .error, text: "Couldn't start Claude Code: \(error.localizedDescription)"))
+            items.append(ChatItem(kind: .error, text: "Couldn't start \(runningAgent == .codex ? "Codex" : "Claude Code"): \(error.localizedDescription)"))
         }
+    }
+
+    // MARK: Codex
+
+    /// Same as `start`, with the Codex CLI: `codex exec --json`, or `codex exec resume <id>`
+    /// to continue a chat (it goes into that very chat, so the Codex app shows it too).
+    private func startCodex(text: String, pics: [Attachment]) {
+        guard let cli = Self.codexURL() else {
+            items.append(ChatItem(kind: .error, text: "Couldn't find Codex. Install the Codex CLI (npm i -g @openai/codex) and sign in with ChatGPT."))
+            return
+        }
+        if items.isEmpty, let t = target {
+            items.append(ChatItem(kind: .note, text: "Continuing “\(t.headline)”: your messages go into that chat in Codex too."))
+        }
+        items.append(ChatItem(kind: .user, text: text, images: pics.map(\.thumb)))
+        runningAgent = .codex
+        var r = target ?? Run(id: "notch-quick-chat")
+        if target == nil { r.title = "Quick chat"; r.cwd = folder; r.tool = "codex" }
+        r.state = .running
+        r.failed = false
+        r.seen = false
+        r.startedAt = Date()
+        r.finishedAt = nil
+        reply = r
+        status = "Thinking…"
+        isRunning = true
+        gotResult = false
+        stderrTail = ""
+        buffer = Data()
+
+        let resumeId = sessionId ?? target?.id
+        var words = text.isEmpty ? "Here's a screenshot." : text
+        // Options go before `resume` (they belong to `codex exec`). A resumed chat gets its
+        // pictures as file paths, which Codex opens itself; a new one gets them attached.
+        var args = ["exec", "--json", "--full-auto", "--skip-git-repo-check", "--cd", folder]
+        if let sid = resumeId {
+            if !pics.isEmpty {
+                words += "\n\n(Screenshot" + (pics.count > 1 ? "s" : "") + ": " + pics.map(\.url.path).joined(separator: ", ") + ")"
+            }
+            args += ["resume", sid, "--", words]
+        } else {
+            for a in pics { args += ["--image", a.url.path] }
+            args += ["--", words]
+        }
+        directId = resumeId
+
+        let p = Process()
+        p.executableURL = cli
+        p.arguments = args
+        p.currentDirectoryURL = URL(fileURLWithPath: folder, isDirectory: true)
+        var env = ProcessInfo.processInfo.environment
+        if let path = Self.loginPath { env["PATH"] = path }
+        else { env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" }
+        // a reply into a Codex chat stays that chat's; a new chat from here is ours
+        if let t = target { env["__CFBundleIdentifier"] = t.bundle.isEmpty ? "com.openai.codex" : t.bundle }
+        else { env["__CFBundleIdentifier"] = ownBundleID }
+        p.environment = env
+        launch(p, stdin: { Data() }, pics: pics)
+    }
+
+    /// One line of `codex exec --json`. Knows the current format (thread / turn / item events)
+    /// and the older one (`{"msg": {"type": …}}`).
+    private func handleCodex(_ o: [String: Any]) {
+        if let msg = o["msg"] as? [String: Any] {             // older Codex
+            switch msg["type"] as? String {
+            case "session_configured": if let s = msg["session_id"] as? String { sessionId = s }
+            case "agent_message": if let t = msg["message"] as? String { addAnswer(t) }
+            case "exec_command_begin": status = "Running a command…"
+            case "task_complete": gotResult = true
+            case "error": if let m = msg["message"] as? String { items.append(ChatItem(kind: .error, text: m)) }; gotResult = true
+            default: break
+            }
+            return
+        }
+        let item = o["item"] as? [String: Any]
+        switch o["type"] as? String {
+        case "thread.started":
+            if let s = o["thread_id"] as? String { sessionId = s }
+        case "turn.started":
+            status = "Thinking…"
+        case "item.started", "item.updated":
+            switch item?["type"] as? String {
+            case "command_execution":
+                let cmd = (item?["command"] as? String ?? "").replacingOccurrences(of: "\n", with: " ")
+                status = cmd.isEmpty ? "Running a command…" : "Running " + TargetMenu.short(cmd, max: 40) + "…"
+            case "file_change": status = "Editing files…"
+            case "web_search": status = "Looking on the web…"
+            case "mcp_tool_call": status = "Using \(item?["server"] as? String ?? "a tool")…"
+            case "todo_list": status = "Planning…"
+            case "reasoning": status = "Thinking…"
+            default: break
+            }
+        case "item.completed":
+            switch item?["type"] as? String {
+            case "agent_message": if let t = item?["text"] as? String { addAnswer(t) }
+            case "error": if let m = item?["message"] as? String { items.append(ChatItem(kind: .note, text: m)) }
+            default: status = "Thinking…"
+            }
+        case "turn.completed":
+            gotResult = true
+        case "turn.failed":
+            gotResult = true
+            let m = (o["error"] as? [String: Any])?["message"] as? String ?? "Codex couldn't finish."
+            items.append(ChatItem(kind: .error, text: m))
+        case "error":
+            if let m = o["message"] as? String, !gotResult {
+                gotResult = true
+                items.append(ChatItem(kind: .error, text: m))
+            }
+        default: break
+        }
+    }
+
+    /// Codex sends each answer whole: add it (a second one in the same turn joins the first).
+    private func addAnswer(_ t: String) {
+        let text = t.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        if items.last?.kind == .assistant { items[items.count - 1].text += "\n\n" + text }
+        else { items.append(ChatItem(kind: .assistant, text: text)) }
+        status = nil
     }
 
     /// One stream-json user message: the pictures first, then your text.
@@ -477,11 +646,13 @@ final class QuickChat: ObservableObject {
 
     /// Hands the conversation to a full terminal session (same context, via --resume).
     func continueInTerminal() {
-        guard let sid = sessionId, let cli = Self.cliURL() else { return }
+        let codex = runningAgent == .codex
+        guard let sid = sessionId, let cli = codex ? Self.codexURL() : Self.cliURL() else { return }
         let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude/menubar")
         let url = dir.appendingPathComponent("continue-\(sid.prefix(8)).command")
         func q(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
-        let script = "#!/bin/zsh -l\ncd \(q(folder))\nexec \(q(cli.path)) --resume \(q(sid))\n"
+        let resume = codex ? "resume \(q(sid))" : "--resume \(q(sid))"
+        let script = "#!/bin/zsh -l\ncd \(q(folder))\nexec \(q(cli.path)) \(resume)\n"
         do {
             try script.write(to: url, atomically: true, encoding: .utf8)
             try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
@@ -500,7 +671,7 @@ final class QuickChat: ObservableObject {
             buffer.removeSubrange(buffer.startIndex...nl)
             guard !line.isEmpty,
                   let o = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any] else { continue }
-            handle(o)
+            if runningAgent == .codex { handleCodex(o) } else { handle(o) }
         }
     }
 
@@ -558,7 +729,8 @@ final class QuickChat: ObservableObject {
         status = nil
         process = nil
         if !gotResult && code != 0 && reason == .exit {
-            let msg = stderrTail.split(separator: "\n").last.map(String.init) ?? "Claude Code exited (\(code))."
+            let msg = stderrTail.split(separator: "\n").last.map(String.init)
+                ?? "\(runningAgent == .codex ? "Codex" : "Claude Code") exited (\(code))."
             items.append(ChatItem(kind: .error, text: msg))
         }
         // drop an empty assistant bubble (e.g. stopped before any text)

@@ -1976,8 +1976,8 @@ struct RunRow: View {
             .buttonStyle(.plain)
             .help("Open this chat")
 
-            // talk to this chat from the box below (Claude Code chats only)
-            if run.isClaude {
+            // talk to this chat from the box below (Claude Code and Codex chats)
+            if run.canReply {
             // talk to this chat from the box below
             Button {
                 withAnimation(.spring(duration: 0.25)) {
@@ -2257,7 +2257,7 @@ struct Composer: View {
     private var placeholder: String {
         if !chat.attachments.isEmpty && chat.draft.isEmpty { return "Say what to look at…" }
         if chat.hasConversation { return "Reply…" }
-        return chat.target != nil ? "Message this chat…" : "Ask Claude…"
+        return chat.target != nil ? "Message this chat…" : "Ask \(chat.agent.name)…"
     }
 
     @ViewBuilder private var sendButton: some View {
@@ -2391,13 +2391,21 @@ struct TargetMenu: View {
                 Section("Continue a chat") {
                     ForEach(Array(chats)) { r in
                         Button { chat.choose(r); NotchController.shared.focusComposer() } label: {
-                            if chat.target?.id == r.id { Label(Self.short(r.headline, max: 60), systemImage: "checkmark") }
-                            else { Text(Self.short(r.headline, max: 60)) }
+                            let name = Self.short(r.headline, max: 60) + (r.isCodex ? "  · Codex" : "")
+                            if chat.target?.id == r.id { Label(name, systemImage: "checkmark") }
+                            else { Text(name) }
                         }
                     }
                 }
             }
-            Section("New chat in") {
+            Section("New chats go to") {
+                ForEach(Agent.allCases, id: \.self) { a in
+                    Button { chat.startNewChat(with: a); NotchController.shared.focusComposer() } label: {
+                        if chat.newChatAgent == a { Label(a.name, systemImage: "checkmark") } else { Text(a.name) }
+                    }
+                }
+            }
+            Section("New \(chat.newChatAgent.name) chat in") {
                 ForEach(Array(folders.prefix(12)), id: \.self) { f in
                     Button { chat.startNewChat(in: f); NotchController.shared.focusComposer() } label: {
                         if chat.target == nil && !chat.hasConversation && f == chat.folder {
@@ -2429,8 +2437,8 @@ struct TargetMenu: View {
     }
 
     private var label: String {
-        if let t = chat.target { return Self.short(t.headline) }
-        return (chat.hasConversation ? "Quick chat · " : "New chat · ") + chat.folderName
+        if let t = chat.target { return Self.short(t.headline) + (t.isCodex ? " · Codex" : "") }
+        return (chat.hasConversation ? "\(chat.agent.name) · " : "New \(chat.agent.name) chat · ") + chat.folderName
     }
 
     /// Long chat titles would push the panel's content past its edges: keep it to one short line.

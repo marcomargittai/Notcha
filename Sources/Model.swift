@@ -38,8 +38,10 @@ struct Run: Identifiable, Equatable {
     var needsYou: Bool { state == .waiting && !waitSeen }
 
     var isQuickChat: Bool { bundle == ownBundleID }
-    /// Claude Code chats can be continued from the notch; Codex and Cursor ones are only shown.
     var isClaude: Bool { tool == "claude" }
+    var isCodex: Bool { tool == "codex" }
+    /// Claude Code and Codex chats can be continued from the notch; Cursor ones are only shown.
+    var canReply: Bool { isClaude || isCodex }
     var toolName: String { tool == "codex" ? "Codex" : tool == "cursor" ? "Cursor" : "Claude" }
 
     var project: String {
@@ -316,7 +318,7 @@ final class RunStore: ObservableObject {
     /// Just browsing an old chat in Claude never makes it the default; viewing one you've been
     /// working with does.
     var latestRun: Run? {
-        runs.values.filter { !$0.isQuickChat && $0.isClaude && $0.startedAt > .distantPast }
+        runs.values.filter { !$0.isQuickChat && $0.canReply && $0.startedAt > .distantPast }
             .max { Self.lastTouched($0) < Self.lastTouched($1) }
     }
 
@@ -340,7 +342,7 @@ final class RunStore: ObservableObject {
 
     /// Chats to continue, most recent first.
     var recentChats: [Run] {
-        runs.values.filter { !$0.isQuickChat && $0.isClaude && $0.startedAt > .distantPast }
+        runs.values.filter { !$0.isQuickChat && $0.canReply && $0.startedAt > .distantPast }
             .sorted { $0.startedAt > $1.startedAt }
     }
 
